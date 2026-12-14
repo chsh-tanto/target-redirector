@@ -37,9 +37,10 @@ import javax.swing.JTextField
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JOptionPane
+import javax.swing.JScrollPane
 
 
-class Redirector(val id: Int, val view: UI, var host_header: Any?, var original: Map<String, Any?>, var replacement: Map<String, Any?>) {
+class Redirector(val id: Int, val view: UI, val row: UI.RedirectRow, var host_header: Any?, var original: Map<String, Any?>, var replacement: Map<String, Any?>) {
 
     companion object {
 
@@ -56,45 +57,39 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
         const val HOST_HEADER_NEW = 2
         const val HOST_HEADER_SPECIFIED = 3
 
-        var instances = mutableListOf<Redirector>()
+        // thread-safe: rows are (de)activated on the Swing thread while requests are processed on Burp's threads
+        var instances = java.util.concurrent.CopyOnWriteArrayList<Redirector>()
         lateinit var view: UI
 
         fun notification(message: String) {
             view.notification(message, "Redirector")
         }
 
-        fun add_instance(host_header: Any?, original_data: Map<String, Any?>, replacement_data: Map<String, Any?>) {
-            val id = instances.size
-            instances.add(Redirector(id, view, host_header, original_data, replacement_data))
-            notification("Initialising new redirector #" + id + " (total " + instances.size + ")")
-        }
-
-        fun remove_instance(id: Int) {
-            instances.removeAt(id)
-            notification("Removed redirector #" + id + " (new total " + instances.size + ")")
-        }
-
-        fun instance_add_or_remove(view_arg: UI, host_header: Any?, original_data: Map<String, Any?>, replacement_data: Map<String, Any?>) : Int {
+        // Activates the row's redirector if it has none, otherwise deactivates and removes it.
+        // Returns the active redirector, or null if the row is now inactive.
+        fun instance_toggle(view_arg: UI, row: UI.RedirectRow, host_header: Any?, original_data: Map<String, Any?>, replacement_data: Map<String, Any?>) : Redirector? {
 
             view = view_arg
 
-            if (instances.isEmpty()) {
-                add_instance(host_header, original_data, replacement_data)
+            var instance = row.redirector
+
+            if (instance == null) {
+                instance = Redirector(row.row_id, view, row, host_header, original_data, replacement_data)
+                if (instance.toggle()) {
+                    instances.add(instance)
+                    notification("Added redirector #" + instance.id + " (total " + instances.size + ")")
+                } else {
+                    instance = null
+                }
+            } else {
+                instance.toggle()
+                instances.remove(instance)
+                notification("Removed redirector #" + instance.id + " (new total " + instances.size + ")")
+                instance = null
             }
 
-            val instance_id = instances.size - 1
-            val instance = instances[instance_id]
-            var result: Int
-
-            if (!instance.toggle()) {
-                Redirector.remove_instance(instance_id)
-                result = -1
-            } else {
-                result = instance_id
-            }          
-            
             listener.toggle_registration()
-            return result
+            return instance
         }
 
         class HttpListener() : IHttpListener {
@@ -134,7 +129,8 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
                     notification("----->")
                     notification("> Incoming request to: ${current_url}")
                     for (instance in instances) {
-                        if (instance.active) instance.perform_redirect(messageInfo)
+                        // first match wins, so one redirection's output is never re-matched by another
+                        if (instance.active && instance.perform_redirect(messageInfo)) break
                     }
                 }
                 else {
@@ -239,9 +235,9 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
 
             BurpExtender.Dns_Json.add(original["host"].toString())
 
-            view.toggle_dns_correction(true)
+            row.toggle_dns_correction(true)
         } else {
-            view.toggle_dns_correction(false)
+            row.toggle_dns_correction(false)
         }        
     }
 
@@ -304,7 +300,7 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
                     continue
                 } else {
                     if (host_header != HOST_HEADER_IGNORE) {
-                        new_host = get_new_host_header(old_host, original_hostname, messageInfo.httpService.host.toLowerCase())
+                        new_host = get_new_host_header(old_host, original_hostname, messageInfo.httpService.host.lowercase())
                         if (old_host == new_host) {
                             notification("Old host header is already set to ${new_host}, no change required")
                             return
@@ -334,14 +330,14 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
                                 )
     }
 
-    fun perform_redirect(messageInfo: IHttpRequestResponse) {
+    fun perform_redirect(messageInfo: IHttpRequestResponse): Boolean {
 
         notification("> Matching against URL: ${original_url()}")
 
         if (
             when (original["host_mode"]) {
                     HOST_PORT_IGNORE -> true
-                    HOST_PORT_SPECIFIED -> if (messageInfo.httpService.host.toLowerCase() == original["host"].toString()) true else false
+                    HOST_PORT_SPECIFIED -> if (messageInfo.httpService.host.lowercase() == original["host"].toString()) true else false
                     HOST_PORT_REGEX -> if (original["host"].toString().toRegex(RegexOption.IGNORE_CASE).matches(messageInfo.httpService.host)) true else false
                     else -> false
             }
@@ -360,7 +356,7 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
         ) {
 
             when (replacement["host_mode"]) {
-                    HOST_PORT_IGNORE -> replacement_host = messageInfo.httpService.host.toLowerCase()
+                    HOST_PORT_IGNORE -> replacement_host = messageInfo.httpService.host.lowercase()
                     HOST_PORT_SPECIFIED -> replacement_host = replacement["host"].toString()
             }
             when (replacement["port_mode"]) {
@@ -373,7 +369,7 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
                     PROTO_HTTPS -> replacement_protocol = "https"
             }
 
-            val original_hostname = messageInfo.httpService.host.toLowerCase()
+            val original_hostname = messageInfo.httpService.host.lowercase()
 
             notification(
                 "> Target changed from ${messageInfo.httpService.protocol}://${messageInfo.httpService.host}:${messageInfo.httpService.port} to ${replacement_url()}"
@@ -386,9 +382,11 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
             )
 
             host_header_set(messageInfo, original_hostname)
-            
+            return true
+
         } else {
             notification("> Target not changed to ${replacement_url()}")
+            return false
         }
     }
 
@@ -424,9 +422,10 @@ class Redirector(val id: Int, val view: UI, var host_header: Any?, var original:
 class UI() : ITab {
 
     override public fun getTabCaption() = "Target Redirector"
-    override public fun getUiComponent() = mainpanel
+    override public fun getUiComponent() = scrollpane
 
     val mainpanel = JPanel()
+    val scrollpane = JScrollPane(mainpanel)
     val innerpanel = JPanel()
 
     val subpanel = JPanel()
@@ -504,7 +503,7 @@ class UI() : ITab {
 
             val data = mutableMapOf<String, Any>()
 
-            if (dropdown_host.selectedIndex == Redirector.HOST_PORT_SPECIFIED) text_host.text = text_host.text.toLowerCase()
+            if (dropdown_host.selectedIndex == Redirector.HOST_PORT_SPECIFIED) text_host.text = text_host.text.lowercase()
             else if (dropdown_host.selectedIndex == Redirector.HOST_PORT_IGNORE) text_host.text = ""
             if (dropdown_port.selectedIndex == Redirector.HOST_PORT_IGNORE) text_port.text = ""
 
@@ -526,73 +525,134 @@ class UI() : ITab {
         }
     }
 
-    val redirect_panel_original = redirect_panel("Redirect host/IP:", true)
-    val redirect_panel_replacement = redirect_panel("to destination host/IP:", false)
+    var row_count = 0
 
-    fun toggle_active(active: Boolean) {
-        redirect_button.text = if (active) "Remove redirection" else "Activate redirection"
-        redirect_panel_original.toggle_lock(active.not())
-        redirect_panel_replacement.toggle_lock(active.not())
-        dropdown_hostheader.setEnabled(active.not())
-        text_hostheader.setEnabled(active.not())
-        if (!active) { cbox_dns_correction.setSelected(false) }
-    }
+    // One complete redirection (original -> replacement + options), backed by its own Redirector
+    inner class RedirectRow(val row_id: Int) : JPanel() {
 
-    fun toggle_dns_correction(enabled: Boolean) {
-        cbox_dns_correction.setSelected(enabled)
-    }
+        var redirector: Redirector? = null
 
-    val redirect_panel_options = JPanel()
+        val redirect_panel_original = redirect_panel("Redirect host/IP:", true)
+        val redirect_panel_replacement = redirect_panel("to destination host/IP:", false)
 
-    val dropdown_hostheader = JComboBox(
-            arrayOf(
-                "Without changing HTTP Host header",
-                "Pre-redirection hostname(:port)",
-                "Post-redirection hostname(:port)",
-                "Set custom HTTP host header value:"
+        fun toggle_active(active: Boolean) {
+            redirect_button.text = if (active) "Remove redirection" else "Activate redirection"
+            redirect_panel_original.toggle_lock(active.not())
+            redirect_panel_replacement.toggle_lock(active.not())
+            dropdown_hostheader.setEnabled(active.not())
+            text_hostheader.setEnabled(active.not())
+            delete_button.setEnabled(active.not())
+            if (!active) { cbox_dns_correction.setSelected(false) }
+        }
+
+        fun toggle_dns_correction(enabled: Boolean) {
+            cbox_dns_correction.setSelected(enabled)
+        }
+
+        val redirect_panel_options = JPanel()
+
+        val dropdown_hostheader = JComboBox(
+                arrayOf(
+                    "Without changing HTTP Host header",
+                    "Pre-redirection hostname(:port)",
+                    "Post-redirection hostname(:port)",
+                    "Set custom HTTP host header value:"
+                )
             )
-        )
 
-    val text_hostheader = JTextField(18)
+        val text_hostheader = JTextField(18)
 
-    fun dropdown_hostheader_get_data(): Any = when (dropdown_hostheader.selectedIndex) {
-            Redirector.HOST_HEADER_IGNORE,
-            Redirector.HOST_HEADER_ORIGINAL,
-            Redirector.HOST_HEADER_NEW
-                    -> {
-                        text_hostheader.text = ""
-                        dropdown_hostheader.selectedIndex
+        fun dropdown_hostheader_get_data(): Any = when (dropdown_hostheader.selectedIndex) {
+                Redirector.HOST_HEADER_IGNORE,
+                Redirector.HOST_HEADER_ORIGINAL,
+                Redirector.HOST_HEADER_NEW
+                        -> {
+                            text_hostheader.text = ""
+                            dropdown_hostheader.selectedIndex
+                        }
+                else -> { text_hostheader.text }
+            }
+
+        fun dropdown_hostheader_click() {
+            when (dropdown_hostheader.selectedIndex) {
+                Redirector.HOST_HEADER_SPECIFIED -> text_hostheader.setVisible(true)
+                else -> text_hostheader.setVisible(false)
+            }
+            text_hostheader.requestFocus()
+            refresh()
+        }
+
+        val cbox_dns_correction = JCheckBox("Invalid original hostname DNS correction")
+
+        val redirect_button = JButton("Activate Redirection")
+        val delete_button = JButton("Delete")
+
+        fun redirect_button_pressed() {
+
+            redirector = Redirector.instance_toggle(
+                    this@UI,
+                    this,
+                    dropdown_hostheader_get_data(),
+                    redirect_panel_original.get_data(),
+                    redirect_panel_replacement.get_data()
+                )
+
+            toggle_active(redirector != null)
+        }
+
+        init {
+            border = BorderFactory.createTitledBorder("Redirector #" + row_id)
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+
+            add(redirect_panel_original)
+            add(redirect_panel_replacement)
+            add(redirect_panel_options)
+
+            redirect_panel_options.add(dropdown_hostheader)
+            redirect_panel_options.add(text_hostheader)
+            redirect_panel_options.add(cbox_dns_correction)
+            redirect_panel_options.add(redirect_button)
+            redirect_panel_options.add(delete_button)
+
+            text_hostheader.setVisible(false)
+
+            dropdown_hostheader.addActionListener(object: ActionListener {
+                override fun actionPerformed(e: ActionEvent) {
+                    if (!true && e.actionCommand == "") {}  // hack to remove compiler warning about e argument being unused
+                    dropdown_hostheader_click()
+                }
+            })
+
+            cbox_dns_correction.setEnabled(false)
+
+            redirect_button.addActionListener(object : ActionListener {
+                override fun actionPerformed(e: ActionEvent) {
+                    if (!true && e.actionCommand == "") {}  // hack to remove compiler warning about e argument being unused
+                    redirect_button_pressed()
+                }
+            })
+
+            delete_button.addActionListener(object : ActionListener {
+                override fun actionPerformed(e: ActionEvent) {
+                    if (!true && e.actionCommand == "") {}  // hack to remove compiler warning about e argument being unused
+                    if (redirector == null) {
+                        subpanel.remove(this@RedirectRow)
+                        refresh()
                     }
-            else -> { text_hostheader.text }
+                }
+            })
         }
+    }
 
-    fun dropdown_hostheader_click() {
-        when (dropdown_hostheader.selectedIndex) {
-            Redirector.HOST_HEADER_SPECIFIED -> text_hostheader.setVisible(true)
-            else -> text_hostheader.setVisible(false)
-        }
-        text_hostheader.requestFocus()
+    fun add_row() {
+        val row = RedirectRow(row_count++)
+        BurpExtender.cb.customizeUiComponent(row)
+        subpanel.add(row)
         refresh()
     }
 
-    val cbox_dns_correction = JCheckBox("Invalid original hostname DNS correction")
+    val add_button = JButton("Add redirection")
 
-    val redirect_button = JButton("Activate Redirection")
-
-    fun redirect_button_pressed() {
-
-        val instance_id = Redirector.instance_add_or_remove(
-                this,
-                dropdown_hostheader_get_data(),
-                redirect_panel_original.get_data(),
-                redirect_panel_replacement.get_data()
-            )
-
-        toggle_active( 
-            if (instance_id > -1) true else false
-        )
-    }
-    
     fun popup_input(text: String, item: String?) = JOptionPane.showInputDialog(
                                                     mainpanel,
                                                     text,
@@ -642,8 +702,6 @@ class UI() : ITab {
         subpanel.repaint();
         innerpanel.validate();
         innerpanel.repaint();
-        redirect_panel_options.validate();
-        redirect_panel_options.repaint();
     }
 
     init {
@@ -658,41 +716,25 @@ class UI() : ITab {
         subpanel.border = BorderFactory.createTitledBorder("Redirect Burp Suite connections")
         subpanel.layout = BoxLayout(subpanel, BoxLayout.Y_AXIS)
 
-        subpanel.add(redirect_panel_original)
-        subpanel.add(redirect_panel_replacement)
-        subpanel.add(redirect_panel_options)
         innerpanel.add(Box.createVerticalGlue())
         innerpanel.add(activationpanel)
 
-        redirect_panel_options.add(dropdown_hostheader)
-        redirect_panel_options.add(text_hostheader)
-        redirect_panel_options.add(cbox_dns_correction)
-
-        text_hostheader.setVisible(false)
-
-        dropdown_hostheader.addActionListener(object: ActionListener {
-            override fun actionPerformed(e: ActionEvent) {
-                if (!true && e.actionCommand == "") {}  // hack to remove compiler warning about e argument being unused
-                dropdown_hostheader_click()
-            }
-        })
-
-        cbox_dns_correction.setEnabled(false)
-
         activationpanel.layout = BoxLayout(activationpanel, BoxLayout.X_AXIS)
 
-        activationpanel.add(redirect_button)
+        activationpanel.add(add_button)
 
-        redirect_button.addActionListener(
+        add_button.addActionListener(
                 object : ActionListener {
                     override fun actionPerformed(e: ActionEvent) {
                         if (!true && e.actionCommand == "") {}  // hack to remove compiler warning about e argument being unused
-                        redirect_button_pressed()
+                        add_row()
                     }
                 }
         )
 
         BurpExtender.cb.customizeUiComponent(mainpanel)
+
+        add_row()
     }
 
 }

@@ -1,2 +1,3 @@
-.jar
-.class
+*.jar
+!burp-extender-api-1.7.22.jar
+*.class
