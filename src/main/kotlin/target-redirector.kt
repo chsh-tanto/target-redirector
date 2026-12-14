@@ -92,18 +92,22 @@ class Redirector(val id: Int, val view: UI, val row: UI.RedirectRow, var host_he
             return instance
         }
 
-        class HttpListener() : IHttpListener {
+        // Proxy traffic is redirected in the proxy listener, so the change shows as an
+        // edited request in Proxy history. All other tools go through the HTTP listener.
+        class HttpListener() : IHttpListener, IProxyListener {
 
             var registered = false
 
             fun deregister() {
                 BurpExtender.cb.removeHttpListener(this)
+                BurpExtender.cb.removeProxyListener(this)
                 notification("Listener removed")
                 registered = false
             }
 
             fun register() {
                 BurpExtender.cb.registerHttpListener(this)
+                BurpExtender.cb.registerProxyListener(this)
                 registered = true
                 notification("Listener enabled")
             }
@@ -117,10 +121,21 @@ class Redirector(val id: Int, val view: UI, val row: UI.RedirectRow, var host_he
                 }
             }
 
+            override fun processProxyMessage(
+                messageIsRequest: Boolean,
+                message: IInterceptedProxyMessage) {
+                process(messageIsRequest, message.messageInfo)
+            }
+
             override fun processHttpMessage(
                 toolFlag: Int,
                 messageIsRequest: Boolean,
                 messageInfo: IHttpRequestResponse) {
+                if (toolFlag == IBurpExtenderCallbacks.TOOL_PROXY) { return }  // already handled by processProxyMessage
+                process(messageIsRequest, messageInfo)
+            }
+
+            fun process(messageIsRequest: Boolean, messageInfo: IHttpRequestResponse) {
                 if (instances.isEmpty() || !registered) { return }
 
                 val current_url = "${messageInfo.httpService.protocol}://${messageInfo.httpService.host}:${messageInfo.httpService.port}"
